@@ -17,21 +17,31 @@ namespace {
     return (abs_tol.size() == 1) ? abs_tol[0] : abs_tol[i];
 }
 
-Error validate_inputs(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
-                      f64& out_dir) noexcept {
-    if (rhs.empty()) return ErrorCode::InvalidArgument;
+} // namespace
+
+TspanIssue validate_tspan(ArrayRef<f64> tspan, f64* out_dir) noexcept {
     const usize nspan = tspan.size();
-    if (nspan < 2) return ErrorCode::InvalidArgument;
+    if (nspan < 2) return TspanIssue::TooShort;
     for (usize i = 0; i < nspan; ++i) {
-        if (!is_finite(tspan[i])) return ErrorCode::InvalidArgument;
+        if (!is_finite(tspan[i])) return TspanIssue::NonFinite;
     }
     const f64 t0 = tspan[0];
     const f64 tf = tspan[nspan - 1];
-    if (t0 == tf) return ErrorCode::InvalidArgument;
+    if (t0 == tf) return TspanIssue::ZeroSpan;
     const f64 dir = (tf > t0) ? 1.0 : -1.0;
     for (usize i = 1; i < nspan; ++i) {
-        if ((tspan[i] - tspan[i - 1]) * dir <= 0.0) return ErrorCode::InvalidArgument;
+        if ((tspan[i] - tspan[i - 1]) * dir <= 0.0) return TspanIssue::NonMonotonic;
     }
+    if (out_dir) *out_dir = dir;
+    return TspanIssue::Ok;
+}
+
+namespace {
+
+Error validate_inputs(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
+                      f64& out_dir) noexcept {
+    if (rhs.empty()) return ErrorCode::InvalidArgument;
+    if (validate_tspan(tspan, &out_dir) != TspanIssue::Ok) return ErrorCode::InvalidArgument;
     const usize d = y0.size();
     if (d == 0) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < d; ++i) {
@@ -51,7 +61,7 @@ Error validate_inputs(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Op
             return ErrorCode::InvalidArgument;
         }
     }
-    out_dir = dir;
+    out_dir = out_dir;
     return Error::ok();
 }
 

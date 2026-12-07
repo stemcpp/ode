@@ -271,6 +271,21 @@ int main(int argc, char** argv) {
     test_harmonic_oscillator_tspan();
     test_backward_and_refine();
     test_errors_and_edge_cases();
+    {
+        using stem::ode::TspanIssue;
+        const keel::f64 one[1] = {0.0};
+        check(stem::ode::validate_tspan(one) == TspanIssue::TooShort, "validate_tspan TooShort");
+        const keel::f64 nan_span[2] = {0.0, keel::Limits<keel::f64>::quiet_nan()};
+        check(stem::ode::validate_tspan(nan_span) == TspanIssue::NonFinite, "validate_tspan NonFinite");
+        const keel::f64 zero_span[2] = {2.0, 2.0};
+        check(stem::ode::validate_tspan(zero_span) == TspanIssue::ZeroSpan, "validate_tspan ZeroSpan");
+        const keel::f64 non_mono[3] = {0.0, 2.0, 1.0};
+        check(stem::ode::validate_tspan(non_mono) == TspanIssue::NonMonotonic, "validate_tspan NonMonotonic");
+        const keel::f64 rev_ok[3] = {3.0, 2.0, 0.0};
+        keel::f64 dir = 0.0;
+        check(stem::ode::validate_tspan(rev_ok, &dir) == TspanIssue::Ok && dir == -1.0,
+              "validate_tspan reverse ok");
+    }
     if (g_failures == 0) {
         keel::println("ALL stem::ode TESTS PASSED");
         return 0;

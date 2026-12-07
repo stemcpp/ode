@@ -22,6 +22,7 @@ using keel::Limits;
 using keel::MatRef;
 using keel::MutArrayRef;
 using keel::Result;
+using keel::u8;
 using keel::usize;
 
 /// RHS callback signature: evaluate dy/dt = f(t, y).
@@ -68,6 +69,16 @@ struct Solution {
         return y[comp * t.size() + step];
     }
 };
+
+enum class TspanIssue : u8 {
+    Ok = 0,
+    TooShort,
+    NonFinite,
+    ZeroSpan,
+    NonMonotonic,
+};
+
+[[nodiscard]] TspanIssue validate_tspan(ArrayRef<f64> tspan, f64* out_dir = nullptr) noexcept;
 
 /// Explicit Dormand-Prince 5(4) adaptive Runge-Kutta integrator with FSAL
 /// and Shampine's free 4th-order dense output.
