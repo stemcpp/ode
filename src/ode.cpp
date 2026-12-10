@@ -30,6 +30,8 @@ using detail::compute_ode_initial_step;
 using detail::emit_accepted_step;
 using detail::EventTracker;
 using detail::finalize_ode_colmajor;
+using detail::hermite_deriv;
+using detail::hermite_interp;
 using detail::validate_ode_inputs;
 
 // ============================================================================
@@ -107,10 +109,28 @@ void dense_eval(f64 theta, f64 dir, f64 h, ArrayRef<f64> y_n, ArrayRef<f64> k1, 
     }
 }
 
+void dense_deriv(f64 theta, ArrayRef<f64> k1, ArrayRef<f64> k3, ArrayRef<f64> k4,
+                 ArrayRef<f64> k5, ArrayRef<f64> k6, ArrayRef<f64> k7,
+                 MutArrayRef<f64> out) noexcept {
+    const f64 t2 = theta * theta;
+    const f64 t3 = t2 * theta;
+    const f64 db1 = 1.0 + (-183.0 / 32.0) * theta + (37.0 / 4.0) * t2 + (-145.0 / 32.0) * t3;
+    const f64 db3 = (3000.0 / 371.0) * theta + (-1000.0 / 53.0) * t2 + (4000.0 / 371.0) * t3;
+    const f64 db4 = (-125.0 / 16.0) * theta + (125.0 / 4.0) * t2 + (-375.0 / 16.0) * t3;
+    const f64 db5 = (9477.0 / 1696.0) * theta + (-2187.0 / 106.0) * t2 + (25515.0 / 1696.0) * t3;
+    const f64 db6 = (-22.0 / 7.0) * theta + 11.0 * t2 + (-55.0 / 7.0) * t3;
+    const f64 db7 = 3.0 * theta - 12.0 * t2 + 10.0 * t3;
+    const usize d = k1.size();
+    for (usize i = 0; i < d; ++i) {
+        out[i] = db1 * k1[i] + db3 * k3[i] + db4 * k4[i] + db5 * k5[i] +
+                 db6 * k6[i] + db7 * k7[i];
+    }
+}
+
 } // namespace dp5
 
 // ============================================================================
-// Bogacki-Shampine 3(2) tableau & cubic Hermite dense output
+// Bogacki-Shampine 3(2) tableau
 // ============================================================================
 
 namespace bs23 {
@@ -130,21 +150,6 @@ constexpr f64 kE1 = 2.0 / 9.0 - 7.0 / 24.0;
 constexpr f64 kE2 = 1.0 / 3.0 - 1.0 / 4.0;
 constexpr f64 kE3 = 4.0 / 9.0 - 1.0 / 3.0;
 constexpr f64 kE4 = 0.0 - 1.0 / 8.0;
-
-void hermite_interp(f64 theta, f64 dir, f64 h, ArrayRef<f64> y_n, ArrayRef<f64> y_new,
-                    ArrayRef<f64> k1, ArrayRef<f64> k4, MutArrayRef<f64> out) noexcept {
-    const f64 one_m_t = 1.0 - theta;
-    const f64 t_tm1 = theta * (theta - 1.0);
-    const f64 one_m_2t = 1.0 - 2.0 * theta;
-    const f64 tm1 = theta - 1.0;
-    const f64 dh = dir * h;
-    const usize d = y_n.size();
-    for (usize i = 0; i < d; ++i) {
-        const f64 dyi = y_new[i] - y_n[i];
-        out[i] = one_m_t * y_n[i] + theta * y_new[i] +
-                 t_tm1 * (one_m_2t * dyi + tm1 * dh * k1[i] + theta * dh * k4[i]);
-    }
-}
 
 } // namespace bs23
 
@@ -196,10 +201,13 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     Array<f64> y_rows(salloc);
+    Array<f64> yp_rows(salloc);
     sol.t.reserve(64);
     y_rows.reserve(64 * d);
+    yp_rows.reserve(64 * d);
     sol.t.push_back(t0);
     append_ode_row(y_rows, ArrayRef<f64>(y.data(), d));
+    append_ode_row(yp_rows, ArrayRef<f64>(k1.data(), d));
 
     const bool emit_at_tspan = (nspan > 2);
     const i32 req_refine = (opts.refine > 0) ? opts.refine : 4;
@@ -297,6 +305,12 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
                                 ArrayRef<f64>(k6.data(), d), ArrayRef<f64>(k7.data(), d),
                                 out);
             };
+            auto deriv_fn = [&](f64 theta, MutArrayRef<f64> out) {
+                dp5::dense_deriv(theta, ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k3.data(), d),
+                                 ArrayRef<f64>(k4.data(), d), ArrayRef<f64>(k5.data(), d),
+                                 ArrayRef<f64>(k6.data(), d), ArrayRef<f64>(k7.data(), d),
+                                 out);
+            };
 
             f64 term_t = 0.0;
             Array<f64> term_y(salloc);
@@ -308,7 +322,8 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
             emit_accepted_step(
                 emit_at_tspan, tspan, next_span_idx, refine, terminated, term_t,
                 ArrayRef<f64>(term_y.data(), term_y.size()), t_old, t_new, dh, hitting_end, d,
-                ArrayRef<f64>(y_new.data(), d), interp_fn, yint, sol, y_rows);
+                ArrayRef<f64>(y_new.data(), d), ArrayRef<f64>(k7.data(), d),
+                interp_fn, deriv_fn, yint, sol, y_rows, yp_rows);
 
             t = terminated ? term_t : t_new;
             if (terminated) {
@@ -342,6 +357,7 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     finalize_ode_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(yp_rows, sol.t.size(), d, sol.yp);
     finalize_ode_colmajor(events.ye_rows, sol.te.size(), d, sol.ye);
     return sol;
 }
@@ -391,10 +407,13 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     Array<f64> y_rows(salloc);
+    Array<f64> yp_rows(salloc);
     sol.t.reserve(64);
     y_rows.reserve(64 * d);
+    yp_rows.reserve(64 * d);
     sol.t.push_back(t0);
     append_ode_row(y_rows, ArrayRef<f64>(y.data(), d));
+    append_ode_row(yp_rows, ArrayRef<f64>(k1.data(), d));
 
     const bool emit_at_tspan = (nspan > 2);
     const i32 req_refine = (opts.refine > 0) ? opts.refine : 1;
@@ -458,10 +477,16 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
             const f64 t_new = hitting_end ? tf : (t + dh);
 
             auto interp_fn = [&](f64 theta, MutArrayRef<f64> out) {
-                bs23::hermite_interp(theta, dir, trial_h, ArrayRef<f64>(y.data(), d),
-                                     ArrayRef<f64>(y_new.data(), d),
-                                     ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k4.data(), d),
-                                     out);
+                hermite_interp(theta, dh, ArrayRef<f64>(y.data(), d),
+                               ArrayRef<f64>(y_new.data(), d),
+                               ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k4.data(), d),
+                               out);
+            };
+            auto deriv_fn = [&](f64 theta, MutArrayRef<f64> out) {
+                hermite_deriv(theta, dh, ArrayRef<f64>(y.data(), d),
+                              ArrayRef<f64>(y_new.data(), d),
+                              ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k4.data(), d),
+                              out);
             };
 
             f64 term_t = 0.0;
@@ -474,7 +499,8 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
             emit_accepted_step(
                 emit_at_tspan, tspan, next_span_idx, refine, terminated, term_t,
                 ArrayRef<f64>(term_y.data(), term_y.size()), t_old, t_new, dh, hitting_end, d,
-                ArrayRef<f64>(y_new.data(), d), interp_fn, yint, sol, y_rows);
+                ArrayRef<f64>(y_new.data(), d), ArrayRef<f64>(k4.data(), d),
+                interp_fn, deriv_fn, yint, sol, y_rows, yp_rows);
 
             t = terminated ? term_t : t_new;
             if (terminated) {
@@ -508,6 +534,7 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     finalize_ode_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(yp_rows, sol.t.size(), d, sol.yp);
     finalize_ode_colmajor(events.ye_rows, sol.te.size(), d, sol.ye);
     return sol;
 }

@@ -16,10 +16,12 @@ namespace {
 
 using detail::append_ode_row;
 using detail::atol_at;
+using detail::compute_num_jac;
 using detail::compute_ode_initial_step;
 using detail::emit_accepted_step;
 using detail::EventTracker;
 using detail::finalize_ode_colmajor;
+using detail::rms_weighted;
 using detail::validate_ode_inputs;
 
 // Shampine & Reichelt NDF(1..5) constants (index 1..5 valid; 0 unused).
@@ -49,41 +51,6 @@ constexpr f64 kErrConst[6] = {
     (-0.0415 * (25.0 / 12.0) + 0.2) / kAlpha[4],
     (1.0 / 6.0) / kAlpha[5],
 };
-
-[[nodiscard]] f64 rms_weighted(ArrayRef<f64> v, ArrayRef<f64> y1, ArrayRef<f64> y2,
-                               const Options& opts) noexcept {
-    const usize d = v.size();
-    f64 sum = 0.0;
-    for (usize i = 0; i < d; ++i) {
-        const f64 sc = atol_at(opts.abs_tol, i) + opts.rel_tol * max(keel::abs(y1[i]), keel::abs(y2[i]));
-        const f64 r = v[i] / sc;
-        sum += r * r;
-    }
-    return keel::sqrt(sum / as<f64>(d));
-}
-
-[[nodiscard]] bool compute_num_jac(RhsFn rhs, f64 t, ArrayRef<f64> y, ArrayRef<f64> fy,
-                                   Array<f64>& ywork, Array<f64>& fwork, Array<f64>& jac,
-                                   usize& fevals) {
-    const usize d = y.size();
-    const f64 sqrt_eps = keel::sqrt(Limits<f64>::kEpsilon);
-    for (usize i = 0; i < d; ++i) ywork[i] = y[i];
-    for (usize j = 0; j < d; ++j) {
-        const f64 delta = sqrt_eps * max(keel::abs(y[j]), 1.0);
-        const f64 y_save = ywork[j];
-        ywork[j] = y_save + delta;
-        const f64 actual_h = ywork[j] - y_save;
-        ++fevals;
-        if (!rhs(t, ArrayRef<f64>(ywork.data(), d), MutArrayRef<f64>(fwork.data(), d))) {
-            return false;
-        }
-        for (usize i = 0; i < d; ++i) {
-            jac[j * d + i] = (fwork[i] - fy[i]) / actual_h;
-        }
-        ywork[j] = y_save;
-    }
-    return true;
-}
 
 [[nodiscard]] bool factor_and_prepare(ArrayRef<f64> jac, f64 gamma, usize d,
                                         Array<f64>& lu, Array<usize>& swap_idx) noexcept {
@@ -192,6 +159,26 @@ void ndf_dense_eval(f64 theta, i32 order, usize d, ArrayRef<f64> ynew, ArrayRef<
     }
 }
 
+void ndf_dense_deriv(f64 theta, f64 dh, i32 order, usize d, ArrayRef<f64> dif,
+                     MutArrayRef<f64> out) noexcept {
+    const f64 s = theta - 1.0;
+    f64 c[6] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    f64 dc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for (i32 j = 1; j <= order; ++j) {
+        const f64 fj = as<f64>(j);
+        const f64 num = s + as<f64>(j - 1);
+        c[j] = c[j - 1] * num / fj;
+        dc[j] = (num * dc[j - 1] + c[j - 1]) / fj;
+    }
+    for (usize i = 0; i < d; ++i) {
+        f64 val = 0.0;
+        for (i32 j = 1; j <= order; ++j) {
+            val += dc[j] * dif[as<usize>(j) * d + i];
+        }
+        out[i] = val / dh;
+    }
+}
+
 } // namespace
 
 Result<Solution> ode15s(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
@@ -254,10 +241,13 @@ Result<Solution> ode15s(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const 
     }
 
     Array<f64> y_rows(salloc);
+    Array<f64> yp_rows(salloc);
     sol.t.reserve(64);
     y_rows.reserve(64 * d);
+    yp_rows.reserve(64 * d);
     sol.t.push_back(t0);
     append_ode_row(y_rows, ArrayRef<f64>(y.data(), d));
+    append_ode_row(yp_rows, ArrayRef<f64>(fy.data(), d));
 
     const bool emit_at_tspan = (nspan > 2);
     const i32 req_refine = (opts.refine > 0) ? opts.refine : 1;
@@ -415,6 +405,9 @@ Result<Solution> ode15s(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const 
                 ndf_dense_eval(theta, k, d, ArrayRef<f64>(ynew.data(), d),
                                ArrayRef<f64>(dif.data(), dif.size()), out);
             };
+            auto deriv_fn = [&](f64 theta, MutArrayRef<f64> out) {
+                ndf_dense_deriv(theta, dh, k, d, ArrayRef<f64>(dif.data(), dif.size()), out);
+            };
 
             f64 term_t = 0.0;
             Array<f64> term_y(salloc);
@@ -426,7 +419,8 @@ Result<Solution> ode15s(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const 
             emit_accepted_step(
                 emit_at_tspan, tspan, next_span_idx, refine, terminated, term_t,
                 ArrayRef<f64>(term_y.data(), term_y.size()), t, tnew, dh, hitting_end, d,
-                ArrayRef<f64>(ynew.data(), d), interp_fn, yint, sol, y_rows);
+                ArrayRef<f64>(ynew.data(), d), ArrayRef<f64>(fnew.data(), d),
+                interp_fn, deriv_fn, yint, sol, y_rows, yp_rows);
 
             t = terminated ? term_t : tnew;
             for (usize i = 0; i < d; ++i) y[i] = terminated ? term_y[i] : ynew[i];
@@ -509,6 +503,7 @@ Result<Solution> ode15s(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const 
     }
 
     finalize_ode_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(yp_rows, sol.t.size(), d, sol.yp);
     finalize_ode_colmajor(events.ye_rows, sol.te.size(), d, sol.ye);
     return sol;
 }

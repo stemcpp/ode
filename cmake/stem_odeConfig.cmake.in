@@ -2,6 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(keel)
+find_dependency(keel_linalg)
 
 include("${CMAKE_CURRENT_LIST_DIR}/stem_odeTargets.cmake")
 
