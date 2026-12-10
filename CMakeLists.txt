@@ -28,6 +28,7 @@ endif()
 
 add_library(stem_ode STATIC
     src/ode.cpp
+    src/ode15s.cpp
 )
 add_library(stem::ode ALIAS stem_ode)
 

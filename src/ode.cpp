@@ -1,23 +1,9 @@
 #include "stem/ode.h"
-
-#include "keel/arena.h"
+#include "events_internal.hpp"
 
 using namespace keel;
 
 namespace stem::ode {
-
-namespace {
-
-// ============================================================================
-// Common helpers: validation, tolerance lookup, initial step, output assembly
-// ============================================================================
-
-[[nodiscard]] f64 atol_at(ArrayRef<f64> abs_tol, usize i) noexcept {
-    if (abs_tol.empty()) return 1e-6;
-    return (abs_tol.size() == 1) ? abs_tol[0] : abs_tol[i];
-}
-
-} // namespace
 
 TspanIssue validate_tspan(ArrayRef<f64> tspan, f64* out_dir) noexcept {
     const usize nspan = tspan.size();
@@ -38,109 +24,13 @@ TspanIssue validate_tspan(ArrayRef<f64> tspan, f64* out_dir) noexcept {
 
 namespace {
 
-Error validate_inputs(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
-                      f64& out_dir) noexcept {
-    if (rhs.empty()) return ErrorCode::InvalidArgument;
-    if (validate_tspan(tspan, &out_dir) != TspanIssue::Ok) return ErrorCode::InvalidArgument;
-    const usize d = y0.size();
-    if (d == 0) return ErrorCode::InvalidArgument;
-    for (usize i = 0; i < d; ++i) {
-        if (!is_finite(y0[i])) return ErrorCode::InvalidArgument;
-    }
-    if (!is_finite(opts.rel_tol) || !(opts.rel_tol > 0.0)) return ErrorCode::InvalidArgument;
-    if (is_nan(opts.max_step) || !(opts.max_step > 0.0)) return ErrorCode::InvalidArgument;
-    if (!is_finite(opts.initial_step) || opts.initial_step < 0.0) return ErrorCode::InvalidArgument;
-    if (opts.refine < 0 || opts.max_steps <= 0 || opts.max_consecutive_failures <= 0) {
-        return ErrorCode::InvalidArgument;
-    }
-    if (!opts.abs_tol.empty() && opts.abs_tol.size() != 1 && opts.abs_tol.size() != d) {
-        return ErrorCode::InvalidArgument;
-    }
-    for (usize i = 0; i < opts.abs_tol.size(); ++i) {
-        if (!is_finite(opts.abs_tol[i]) || !(opts.abs_tol[i] > 0.0)) {
-            return ErrorCode::InvalidArgument;
-        }
-    }
-    out_dir = out_dir;
-    return Error::ok();
-}
-
-void append_row(Array<f64>& rows_buf, ArrayRef<f64> row) {
-    const usize old_n = rows_buf.size();
-    const usize d = row.size();
-    rows_buf.resize(old_n + d);
-    for (usize i = 0; i < d; ++i) {
-        rows_buf[old_n + i] = row[i];
-    }
-}
-
-void finalize_colmajor(const Array<f64>& rows_buf, usize m, usize d, Array<f64>& out_colmajor) {
-    out_colmajor.resize(m * d);
-    for (usize i = 0; i < m; ++i) {
-        const usize row_off = i * d;
-        for (usize j = 0; j < d; ++j) {
-            out_colmajor[j * m + i] = rows_buf[row_off + j];
-        }
-    }
-}
-
-// Hairer-Norsett-Wanner Vol I, Eq. (4.14) automatic initial step size.
-[[nodiscard]] bool compute_initial_step(RhsFn rhs, f64 t0, f64 tf, f64 dir, ArrayRef<f64> y,
-                                        ArrayRef<f64> k1, const Options& opts, f64 order_exp,
-                                        Array<f64>& y1, Array<f64>& k2_trial, usize& num_fevals,
-                                        f64& out_h) {
-    f64 h = opts.initial_step;
-    if (h > 0.0) {
-        out_h = h;
-        return true;
-    }
-
-    const usize d = y.size();
-    const f64 df = as<f64>(d);
-    const f64 span_len = keel::abs(tf - t0);
-
-    f64 d0 = 0.0;
-    f64 d1 = 0.0;
-    for (usize i = 0; i < d; ++i) {
-        const f64 sc = atol_at(opts.abs_tol, i) + opts.rel_tol * keel::abs(y[i]);
-        const f64 r0 = y[i] / sc;
-        const f64 r1 = k1[i] / sc;
-        d0 += r0 * r0;
-        d1 += r1 * r1;
-    }
-    d0 = keel::sqrt(d0 / df);
-    d1 = keel::sqrt(d1 / df);
-    f64 h0 = (!is_finite(d0) || !is_finite(d1) || d0 < 1e-5 || d1 < 1e-5) ? 1e-6 : (0.01 * d0 / d1);
-    h0 = min(h0, span_len);
-    if (!(h0 > 0.0) || !is_finite(h0)) h0 = max(1e-6, span_len * 1e-3);
-
-    for (usize i = 0; i < d; ++i) {
-        y1[i] = y[i] + dir * h0 * k1[i];
-    }
-    ++num_fevals;
-    if (!rhs(t0 + dir * h0, ArrayRef<f64>(y1.data(), d), MutArrayRef<f64>(k2_trial.data(), d))) {
-        return false;
-    }
-
-    f64 d2 = 0.0;
-    for (usize i = 0; i < d; ++i) {
-        const f64 sc = atol_at(opts.abs_tol, i) + opts.rel_tol * keel::abs(y[i]);
-        const f64 diff = (k2_trial[i] - k1[i]) / sc;
-        d2 += diff * diff;
-    }
-    d2 = keel::sqrt(d2 / df) / h0;
-
-    const f64 max_d12 = max(d1, d2);
-    const f64 h1 =
-        (!is_finite(max_d12) || max_d12 < 1e-15) ? max(1e-6, h0 * 1e-3) : keel::pow(0.01 / max_d12, order_exp);
-
-    h = min(min(100.0 * h0, h1), min(opts.max_step, span_len));
-    if (!(h > 0.0) || !is_finite(h)) {
-        h = min(span_len, max(1e-6, span_len * 1e-3));
-    }
-    out_h = h;
-    return true;
-}
+using detail::append_ode_row;
+using detail::atol_at;
+using detail::compute_ode_initial_step;
+using detail::emit_accepted_step;
+using detail::EventTracker;
+using detail::finalize_ode_colmajor;
+using detail::validate_ode_inputs;
 
 // ============================================================================
 // Dormand-Prince 5(4) tableau & Shampine's free 4th-order dense output
@@ -267,7 +157,7 @@ void hermite_interp(f64 theta, f64 dir, f64 h, ArrayRef<f64> y_n, ArrayRef<f64> 
 Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
                        Allocator* alloc) {
     f64 dir = 1.0;
-    KEEL_TRY(validate_inputs(rhs, tspan, y0, opts, dir));
+    KEEL_TRY(validate_ode_inputs(rhs, tspan, y0, opts, dir));
 
     Solution sol(alloc);
     sol.dim = y0.size();
@@ -294,9 +184,14 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     f64 h = 0.0;
-    if (!compute_initial_step(rhs, t0, tf, dir, ArrayRef<f64>(y.data(), d),
-                              ArrayRef<f64>(k1.data(), d), opts, 1.0 / 5.0, ytmp, k2,
-                              sol.num_fevals, h)) {
+    if (!compute_ode_initial_step(rhs, t0, tf, dir, ArrayRef<f64>(y.data(), d),
+                                  ArrayRef<f64>(k1.data(), d), opts, 1.0 / 5.0, ytmp, k2,
+                                  sol.num_fevals, h)) {
+        return ErrorCode::Cancelled;
+    }
+
+    EventTracker events(salloc);
+    if (!events.init(opts.events, t0, ArrayRef<f64>(y.data(), d))) {
         return ErrorCode::Cancelled;
     }
 
@@ -304,7 +199,7 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     sol.t.reserve(64);
     y_rows.reserve(64 * d);
     sol.t.push_back(t0);
-    append_row(y_rows, ArrayRef<f64>(y.data(), d));
+    append_ode_row(y_rows, ArrayRef<f64>(y.data(), d));
 
     const bool emit_at_tspan = (nspan > 2);
     const i32 req_refine = (opts.refine > 0) ? opts.refine : 4;
@@ -317,8 +212,9 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
         (opts.max_consecutive_failures > 0) ? opts.max_consecutive_failures : 10;
     i32 step_count = 0;
     i32 failed_in_a_row = 0;
+    bool terminated = false;
 
-    while ((dir > 0.0 ? (t < tf) : (t > tf)) && step_count < max_steps) {
+    while ((dir > 0.0 ? (t < tf) : (t > tf)) && step_count < max_steps && !terminated) {
         ++step_count;
         const f64 dist_to_end = (tf - t) * dir;
         f64 trial_h = min(h, dist_to_end);
@@ -394,46 +290,31 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
             const f64 t_old = t;
             const f64 t_new = hitting_end ? tf : (t + dh);
 
-            if (emit_at_tspan) {
-                while (next_span_idx < nspan) {
-                    const f64 tt = tspan[next_span_idx];
-                    const f64 theta = (tt - t_old) / dh;
-                    if (!hitting_end && theta > 1.0 + 1e-12) break;
-                    const f64 clamped = max(0.0, min(1.0, theta));
-                    if (keel::abs(clamped - 1.0) < 1e-15 ||
-                        (hitting_end && next_span_idx + 1 == nspan)) {
-                        sol.t.push_back(tt);
-                        append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
-                    } else {
-                        dp5::dense_eval(clamped, dir, trial_h, ArrayRef<f64>(y.data(), d),
-                                        ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k3.data(), d),
-                                        ArrayRef<f64>(k4.data(), d), ArrayRef<f64>(k5.data(), d),
-                                        ArrayRef<f64>(k6.data(), d), ArrayRef<f64>(k7.data(), d),
-                                        MutArrayRef<f64>(yint.data(), d));
-                        sol.t.push_back(tt);
-                        append_row(y_rows, ArrayRef<f64>(yint.data(), d));
-                    }
-                    ++next_span_idx;
-                }
-            } else if (refine > 1) {
-                for (i32 r = 1; r < refine; ++r) {
-                    const f64 theta = as<f64>(r) / as<f64>(refine);
-                    dp5::dense_eval(theta, dir, trial_h, ArrayRef<f64>(y.data(), d),
-                                    ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k3.data(), d),
-                                    ArrayRef<f64>(k4.data(), d), ArrayRef<f64>(k5.data(), d),
-                                    ArrayRef<f64>(k6.data(), d), ArrayRef<f64>(k7.data(), d),
-                                    MutArrayRef<f64>(yint.data(), d));
-                    sol.t.push_back(t_old + dh * theta);
-                    append_row(y_rows, ArrayRef<f64>(yint.data(), d));
-                }
-                sol.t.push_back(t_new);
-                append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
-            } else {
-                sol.t.push_back(t_new);
-                append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
+            auto interp_fn = [&](f64 theta, MutArrayRef<f64> out) {
+                dp5::dense_eval(theta, dir, trial_h, ArrayRef<f64>(y.data(), d),
+                                ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k3.data(), d),
+                                ArrayRef<f64>(k4.data(), d), ArrayRef<f64>(k5.data(), d),
+                                ArrayRef<f64>(k6.data(), d), ArrayRef<f64>(k7.data(), d),
+                                out);
+            };
+
+            f64 term_t = 0.0;
+            Array<f64> term_y(salloc);
+            if (!events.detect_step(opts.events, t_old, dh, d, ArrayRef<f64>(y_new.data(), d),
+                                    interp_fn, sol, yint, terminated, term_t, term_y, salloc)) {
+                return ErrorCode::Cancelled;
             }
 
-            t = t_new;
+            emit_accepted_step(
+                emit_at_tspan, tspan, next_span_idx, refine, terminated, term_t,
+                ArrayRef<f64>(term_y.data(), term_y.size()), t_old, t_new, dh, hitting_end, d,
+                ArrayRef<f64>(y_new.data(), d), interp_fn, yint, sol, y_rows);
+
+            t = terminated ? term_t : t_new;
+            if (terminated) {
+                for (usize i = 0; i < d; ++i) y[i] = term_y[i];
+                break;
+            }
             swap(y, y_new);
             swap(k1, k7);
             failed_in_a_row = 0;
@@ -456,11 +337,12 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
         }
     }
 
-    if (dir > 0.0 ? (t < tf) : (t > tf)) {
+    if (!terminated && (dir > 0.0 ? (t < tf) : (t > tf))) {
         return ErrorCode::NotConverged;
     }
 
-    finalize_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(events.ye_rows, sol.te.size(), d, sol.ye);
     return sol;
 }
 
@@ -471,7 +353,7 @@ Result<Solution> ode45(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
 Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const Options& opts,
                        Allocator* alloc) {
     f64 dir = 1.0;
-    KEEL_TRY(validate_inputs(rhs, tspan, y0, opts, dir));
+    KEEL_TRY(validate_ode_inputs(rhs, tspan, y0, opts, dir));
 
     Solution sol(alloc);
     sol.dim = y0.size();
@@ -497,9 +379,14 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     }
 
     f64 h = 0.0;
-    if (!compute_initial_step(rhs, t0, tf, dir, ArrayRef<f64>(y.data(), d),
-                              ArrayRef<f64>(k1.data(), d), opts, 1.0 / 3.0, ytmp, k2,
-                              sol.num_fevals, h)) {
+    if (!compute_ode_initial_step(rhs, t0, tf, dir, ArrayRef<f64>(y.data(), d),
+                                  ArrayRef<f64>(k1.data(), d), opts, 1.0 / 3.0, ytmp, k2,
+                                  sol.num_fevals, h)) {
+        return ErrorCode::Cancelled;
+    }
+
+    EventTracker events(salloc);
+    if (!events.init(opts.events, t0, ArrayRef<f64>(y.data(), d))) {
         return ErrorCode::Cancelled;
     }
 
@@ -507,7 +394,7 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
     sol.t.reserve(64);
     y_rows.reserve(64 * d);
     sol.t.push_back(t0);
-    append_row(y_rows, ArrayRef<f64>(y.data(), d));
+    append_ode_row(y_rows, ArrayRef<f64>(y.data(), d));
 
     const bool emit_at_tspan = (nspan > 2);
     const i32 req_refine = (opts.refine > 0) ? opts.refine : 1;
@@ -520,8 +407,9 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
         (opts.max_consecutive_failures > 0) ? opts.max_consecutive_failures : 10;
     i32 step_count = 0;
     i32 failed_in_a_row = 0;
+    bool terminated = false;
 
-    while ((dir > 0.0 ? (t < tf) : (t > tf)) && step_count < max_steps) {
+    while ((dir > 0.0 ? (t < tf) : (t > tf)) && step_count < max_steps && !terminated) {
         ++step_count;
         const f64 dist_to_end = (tf - t) * dir;
         f64 trial_h = min(h, dist_to_end);
@@ -569,45 +457,30 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
             const f64 t_old = t;
             const f64 t_new = hitting_end ? tf : (t + dh);
 
-            if (emit_at_tspan) {
-                while (next_span_idx < nspan) {
-                    const f64 tt = tspan[next_span_idx];
-                    const f64 theta = (tt - t_old) / dh;
-                    if (!hitting_end && theta > 1.0 + 1e-12) break;
-                    const f64 clamped = max(0.0, min(1.0, theta));
-                    if (keel::abs(clamped - 1.0) < 1e-15 ||
-                        (hitting_end && next_span_idx + 1 == nspan)) {
-                        sol.t.push_back(tt);
-                        append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
-                    } else {
-                        bs23::hermite_interp(clamped, dir, trial_h, ArrayRef<f64>(y.data(), d),
-                                             ArrayRef<f64>(y_new.data(), d),
-                                             ArrayRef<f64>(k1.data(), d),
-                                             ArrayRef<f64>(k4.data(), d),
-                                             MutArrayRef<f64>(yint.data(), d));
-                        sol.t.push_back(tt);
-                        append_row(y_rows, ArrayRef<f64>(yint.data(), d));
-                    }
-                    ++next_span_idx;
-                }
-            } else if (refine > 1) {
-                for (i32 r = 1; r < refine; ++r) {
-                    const f64 theta = as<f64>(r) / as<f64>(refine);
-                    bs23::hermite_interp(theta, dir, trial_h, ArrayRef<f64>(y.data(), d),
-                                         ArrayRef<f64>(y_new.data(), d),
-                                         ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k4.data(), d),
-                                         MutArrayRef<f64>(yint.data(), d));
-                    sol.t.push_back(t_old + dh * theta);
-                    append_row(y_rows, ArrayRef<f64>(yint.data(), d));
-                }
-                sol.t.push_back(t_new);
-                append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
-            } else {
-                sol.t.push_back(t_new);
-                append_row(y_rows, ArrayRef<f64>(y_new.data(), d));
+            auto interp_fn = [&](f64 theta, MutArrayRef<f64> out) {
+                bs23::hermite_interp(theta, dir, trial_h, ArrayRef<f64>(y.data(), d),
+                                     ArrayRef<f64>(y_new.data(), d),
+                                     ArrayRef<f64>(k1.data(), d), ArrayRef<f64>(k4.data(), d),
+                                     out);
+            };
+
+            f64 term_t = 0.0;
+            Array<f64> term_y(salloc);
+            if (!events.detect_step(opts.events, t_old, dh, d, ArrayRef<f64>(y_new.data(), d),
+                                    interp_fn, sol, yint, terminated, term_t, term_y, salloc)) {
+                return ErrorCode::Cancelled;
             }
 
-            t = t_new;
+            emit_accepted_step(
+                emit_at_tspan, tspan, next_span_idx, refine, terminated, term_t,
+                ArrayRef<f64>(term_y.data(), term_y.size()), t_old, t_new, dh, hitting_end, d,
+                ArrayRef<f64>(y_new.data(), d), interp_fn, yint, sol, y_rows);
+
+            t = terminated ? term_t : t_new;
+            if (terminated) {
+                for (usize i = 0; i < d; ++i) y[i] = term_y[i];
+                break;
+            }
             swap(y, y_new);
             swap(k1, k4);
             failed_in_a_row = 0;
@@ -630,11 +503,12 @@ Result<Solution> ode23(RhsFn rhs, ArrayRef<f64> tspan, ArrayRef<f64> y0, const O
         }
     }
 
-    if (dir > 0.0 ? (t < tf) : (t > tf)) {
+    if (!terminated && (dir > 0.0 ? (t < tf) : (t > tf))) {
         return ErrorCode::NotConverged;
     }
 
-    finalize_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(y_rows, sol.t.size(), d, sol.y);
+    finalize_ode_colmajor(events.ye_rows, sol.te.size(), d, sol.ye);
     return sol;
 }
 
