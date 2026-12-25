@@ -29,11 +29,11 @@ constexpr f64 kHarmonicG[6] = {0.0, 1.0, 1.5, 11.0 / 6.0, 25.0 / 12.0, 137.0 / 6
 constexpr f64 kKappa[6]     = {0.0, -0.1850, -1.0 / 9.0, -0.0823, -0.0415, 0.0};
 constexpr f64 kAlpha[6]     = {
     0.0,
-    (1.0 - (-0.1850)) * 1.0,
-    (1.0 - (-1.0 / 9.0)) * 1.5,
-    (1.0 - (-0.0823)) * (11.0 / 6.0),
-    (1.0 - (-0.0415)) * (25.0 / 12.0),
-    137.0 / 60.0,
+    (1.0 - kKappa[1]) * kHarmonicG[1],
+    (1.0 - kKappa[2]) * kHarmonicG[2],
+    (1.0 - kKappa[3]) * kHarmonicG[3],
+    (1.0 - kKappa[4]) * kHarmonicG[4],
+    (1.0 - kKappa[5]) * kHarmonicG[5],
 };
 constexpr f64 kInvGa[6] = {
     0.0,
